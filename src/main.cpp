@@ -157,7 +157,8 @@ void loop()
       if (receivedPacket[1] == 'S' && receivedPacket[2] == 'O' && receivedPacket[3] == 'S')
       {
         DBG("SOS Received\n");
-        SOS.start();
+        if (!SOS.active)
+          SOS.start();
       }
     }
   }

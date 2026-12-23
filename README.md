@@ -12,7 +12,7 @@ The project is a lightweight handheld digital radio (walkie-talkie) with push-to
 ### Voice Communication (NRF24L01+)
 * **Push-to-Talk (PTT) Audio Streaming:** Live RF audio TX/RX over NRF24L01+.
 * **Adjustable RF Data Rate:** `250 kbps`, `1 Mbps`, `2 Mbps` selectable from the device.
-* **Adjustable RF Channel:** Cycles through predefined channels (`90`, `100`, `110`).
+* **Adjustable RF Channel:** Cycles through predefined channels (`25`, `50`, `78`).
 * **Adjustable TX Power:** `MIN / LOW / HIGH / MAX`.
 * **Volume Control:** Local speaker playback volume adjustment.
 

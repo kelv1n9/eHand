@@ -1,8 +1,13 @@
 #include "RF24.h"
 #include <userConfig.h>
+#include <util/atomic.h>
 
 #define CSN_PIN 8
 #define CE_PIN 7
+
+#define STREAM_TIMEOUT_CHECKS 250
+#define MESSAGE_REPEATS 20
+#define MESSAGE_INTERVAL_MS 10
 
 #define PIN (ANALOG_PIN >= 14) ? (ANALOG_PIN - 14) : ANALOG_PIN
 
@@ -39,12 +44,36 @@ byte buffer[2][BUFFER_SIZE];              // Two audio payload buffers; each hol
 // Volume control
 volatile char volMod = -1; // Volume shift: negative = right shift (quieter), positive = left shift (louder)
 
+struct RadioLock
+{
+    uint8_t saved;
+
+    RadioLock()
+    {
+        ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+        {
+            saved = TIMSK1;
+            TIMSK1 = 0;
+        }
+    }
+
+    ~RadioLock()
+    {
+        TIMSK1 = saved;
+    }
+};
+
 /*****************************************************************************************************************************/
 /************************************************* General Section ***********************************************************/
 
 void receive()
 {
-    TIMSK1 &= ~(_BV(OCIE1B) | _BV(OCIE1A)); // Disable the transmit interrupts
+    TIMSK1 = 0;
+    TCCR1A &= ~(1 << COM1A1);
+    isStreaming = false;
+    pauseCntr = 0;
+    bufCtr = 0;
+    intCount = 0;
     ADCSRA = 0;                             // Disable Analog to Digital Converter (ADC)
     ADCSRB = 0;                             // Disable Analog to Digital Converter (ADC)
     buffEmpty[0] = 1;                       // Set the buffers to empty
@@ -58,8 +87,9 @@ void receive()
 
 void transmit()
 {   
-    TIMSK1 &= ~((1 << ICIE1) | (1 << TOIE1)); // Disable the receive interrupts
+    TIMSK1 = 0;
     radio.stopListening();                    // Enter transmit mode on the radio
+    radio.flush_tx();
     radio.openWritingPipe(pipes[1]);          // Set up reading and writing pipes
     radio.openReadingPipe(1, pipes[0]);
 
@@ -74,7 +104,7 @@ void transmit()
     TCCR1A &= ~((1 << COM1A1));             // Disable output to speaker
     ADMUX |= (1 << ADLAR);                  // Left-shift result so only high byte needs to be read
     ADCSRB |= (1 << ADTS0) | (1 << ADTS2);  // Attach ADC start to TIMER1 Capture interrupt flag
-    ADCSRA = 1;                             // Adjust sampling rate of ADC depending on sample rate
+    ADCSRA = (1 << ADPS2);
     ADCSRA |= (1 << ADEN) | (1 << ADATE);   // ADC Enable, Auto-trigger enable
     TIMSK1 = (1 << OCIE1B) | (1 << OCIE1A); // Enable the TIMER1 COMPA and COMPB interrupts
 }
@@ -84,7 +114,7 @@ void RadioBegin()
     radio.begin();
     radio.setAutoAck(0);                   // Disable ACKnowledgement packets
     radio.setRetries(0, 0);                // Set the number of retry attempts and delay between retry attempts
-    radio.setCRCLength(RF24_CRC_DISABLED); // Set CRC to 1 byte for speed
+    radio.setCRCLength(RF24_CRC_16);
 
     TCCR1A = (1 << COM1A1) | (1 << WGM11);              // Enable the timer port/pin as output
     TCCR1B = (1 << WGM13) | (1 << WGM12) | (1 << CS10); // FPWM, 585.93035 Hz
@@ -95,15 +125,30 @@ void RadioBegin()
 
 void sendMessage(const uint8_t *packet)
 {
-    cli();
-    TIMSK1 &= ~((1 << ICIE1) | (1 << TOIE1));
+    TIMSK1 = 0;
     radio.stopListening();
     radio.openWritingPipe(pipes[1]);
     radio.flush_tx();
 
-    radio.write(packet, BUFFER_SIZE, 1);
+    for (uint8_t i = 0; i < MESSAGE_REPEATS; i++)
+    {
+        radio.startFastWrite(packet, BUFFER_SIZE, 1);
+        delay(MESSAGE_INTERVAL_MS);
+    }
 
     receive();
+}
+
+bool isMessage(const byte *packet)
+{
+    return packet[0] == PROTOCOL_HEADER && packet[1] == 'S' && packet[2] == 'O' && packet[3] == 'S';
+}
+
+void storeMessage(const byte *packet)
+{
+    for (uint8_t i = 0; i < BUFFER_SIZE; i++)
+        messageBuffer[i] = packet[i];
+    msgReady = true;
 }
 
 bool readMessage(uint8_t *out)
@@ -178,8 +223,11 @@ void handleRadio()
             TIMSK1 &= ~(1 << ICIE1);                        // Disable this interrupt so it is not triggered while still running (this may take a while)
             sei();                                          // Enable nested interrupts (other interrupts can interrupt this one)
             radio.read(&buffer[notWhichBuff], BUFFER_SIZE); // Read the payload from the radio
+            if (isMessage(buffer[notWhichBuff]))
+                storeMessage(buffer[notWhichBuff]);
+            else
+                buffEmpty[notWhichBuff] = false;            // Indicate that a buffer is now full and ready to play
             TIMSK1 |= (1 << ICIE1);                         // Finished, re-enable the interrupt vector that runs this function
-            buffEmpty[notWhichBuff] = false;                // Indicate that a buffer is now full and ready to play
             pauseCntr = 0;                                  // For disabling speaker when no data is being received
         }
         else
@@ -187,8 +235,8 @@ void handleRadio()
             pauseCntr++; // No payload available, keep track of how many for disabling the speaker
         }
 
-        if (pauseCntr > 20)
-        {                        // If we failed to get a payload 20 times, disable the speaker output
+        if (pauseCntr > STREAM_TIMEOUT_CHECKS)
+        {
             pauseCntr = 0;       // Reset the failure counter
             isStreaming = false; // Indicate that isStreaming is stopped
 
@@ -207,11 +255,9 @@ void handleRadio()
             radio.read(&buffer[0], BUFFER_SIZE); // Read the payload into the buffer
 
             // Additional commands can be added here for controlling other things via radio command
-            if (buffer[0][0] == PROTOCOL_HEADER)
+            if (isMessage(buffer[0]))
             {
-                for (uint8_t i = 0; i < BUFFER_SIZE; i++)
-                    messageBuffer[i] = buffer[0][i];
-                msgReady = true;
+                storeMessage(buffer[0]);
             }
             else
             {

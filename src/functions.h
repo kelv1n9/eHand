@@ -21,7 +21,7 @@
 #endif
 
 #define NAME "eHand"
-#define VERSION "2.2.0"
+#define VERSION "2.3.0"
 
 // PINS
 #define LED_PIN 6
@@ -54,7 +54,7 @@
 #define SOS_FREQ 800
 #define SOS_TIME_UNIT 100
 
-const uint8_t channels[] = {90, 100, 110};
+const uint8_t channels[] = {25, 50, 78};
 #define CHANNEL_COUNT (sizeof(channels) / sizeof(channels[0]))
 
 Vcc vcc(1);
@@ -83,7 +83,7 @@ uint8_t channelIdx = 0;
 uint8_t channel = channels[channelIdx];
 uint8_t volume = 4;
 uint8_t maxVolume = 7;
-uint8_t dataRateIdx = 1;
+uint8_t dataRateIdx = 0;
 uint8_t txPowerIdx = 2;
 uint16_t beaconPeriod = 1000;
 uint32_t nextBlinkAt;
@@ -96,12 +96,14 @@ uint8_t receivedPacket[BUFFER_SIZE];
 
 void applyChannel()
 {
+    RadioLock lock;
     radio.setChannel(channel);
     DBG("Channel: %u\n", channel);
 }
 
 void applyDataRate()
 {
+    RadioLock lock;
     switch (dataRateIdx)
     {
     case 0:
@@ -121,6 +123,7 @@ void applyDataRate()
 
 void applyTxPower()
 {
+    RadioLock lock;
     switch (txPowerIdx)
     {
     case 0:
@@ -581,7 +584,7 @@ struct SOSPlayer
 
 bool isLowBattery()
 {
-    bool low;
+    static bool low = false;
     static uint32_t nextSampleAt;
 
     if (millis() >= nextSampleAt)

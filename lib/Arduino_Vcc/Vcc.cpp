@@ -77,7 +77,11 @@ float Vcc::Read_Volts(void)
   ADCSRD |= _BV(BGEN);
 #endif
 
+#if defined(__LGT8FX8P__)
+  ADCSRA = _BV(ADEN) | _BV(ADPS2);
+#else
   ADCSRA = (adcsra_bak | _BV(ADEN)) & ~_BV(ADATE);
+#endif
   ADCSRB = (adcsrb_bak & ~(_BV(ADTS2) | _BV(ADTS1) | _BV(ADTS0)));
 
   if (ADMUX != ADMUX_VCCWRT1V1)
