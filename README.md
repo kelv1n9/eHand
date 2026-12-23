@@ -12,7 +12,7 @@ The project is a lightweight handheld digital radio (walkie-talkie) with push-to
 ### Voice Communication (NRF24L01+)
 * **Push-to-Talk (PTT) Audio Streaming:** Live RF audio TX/RX over NRF24L01+.
 * **Adjustable RF Data Rate:** `250 kbps`, `1 Mbps`, `2 Mbps` selectable from the device.
-* **Adjustable RF Channel:** Cycles through predefined channels (`25`, `50`, `78`).
+* **Adjustable RF Channel:** Cycles through predefined channels (`24`, `50`, `73`).
 * **Adjustable TX Power:** `MIN / LOW / HIGH / MAX`.
 * **Volume Control:** Local speaker playback volume adjustment.
 
@@ -29,6 +29,8 @@ The project is a lightweight handheld digital radio (walkie-talkie) with push-to
 * **Battery Monitoring:** Voltage measurement via `Arduino_Vcc` with low/mid battery indication.
 * **EEPROM Settings Persistence:** Saves channel, volume, data rate, TX power, and roger-beep state.
 * **PTT Lock:** Lock/unlock transmit flow directly from controls.
+* **Transmit Limit:** Transmission stops automatically after 2 minutes.
+* **Radio Recovery:** The radio is checked every second and restarted if it stops responding.
 
 ---
 
@@ -115,7 +117,6 @@ Notes:
 * `src/main.cpp` — application loop, input handling, mode switching
 * `src/functions.h` — feature logic, settings, modes, LED/battery/audio helpers
 * `lib/DataTransfer/` — NRF24 audio streaming + command packet transport
-* `lib/Tone/` — timer-free tone generation helpers
 * `lib/Arduino_Vcc/` — battery voltage measurement
 * `3D Model/` — enclosure/mechanical files
 

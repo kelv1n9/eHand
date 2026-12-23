@@ -9,8 +9,9 @@ void setup()
   DBG("Name: %s\n", NAME);
   DBG("Version: %s\n\n", VERSION);
 #endif
-  RadioBegin();
+  audioBegin();
   loadSettings();
+  startRadio();
   blinker.begin();
 
   uint16_t volts = vcc.Read_Volts() * 1000;
@@ -28,6 +29,7 @@ void loop()
 {
   encoder.tick();
   PTT.tick();
+  checkRadio();
 
   if (beacon.enabled)
   {
@@ -211,22 +213,14 @@ void loop()
     // Transmit if not receiving
     if (!isStreaming && !isTx && !pttLocked)
     {
-      transmit();
-      digitalWrite(LED_PIN, isInvisibleMode ? LOW : HIGH);
-      isTx = true;
-      DBG("Transmitting...\n");
+      startTransmit();
     }
     else if (pttLocked)
     {
       pttLocked = false;
       DBG("PTT Lock released\n");
       if (isTx)
-      {
-        blinker.stop();
-        receive();
-        isTx = false;
-        DBG("Receiving...\n");
-      }
+        stopTransmit();
     }
   }
 
@@ -240,16 +234,18 @@ void loop()
   {
     if (millis() - releaseAt >= PTT_RELEASE_MS && !PTT.pressing())
     {
-      releasePending = false;
-      blinker.stop();
-      receive();
-      isTx = false;
-      DBG("Receiving...\n");
+      stopTransmit();
     }
     else if (PTT.pressing())
     {
       releasePending = false;
     }
+  }
+
+  if (isTx && millis() - txStartedAt >= TX_LIMIT_MS)
+  {
+    stopTransmit();
+    playTone(400, 300);
   }
 
   // Blink LED when radio is waiting

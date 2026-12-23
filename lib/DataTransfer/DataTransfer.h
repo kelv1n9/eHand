@@ -6,43 +6,58 @@
 #define CE_PIN 7
 
 #define STREAM_TIMEOUT_CHECKS 250
+#define RADIO_POLL_TICKS 8
 #define MESSAGE_REPEATS 20
 #define MESSAGE_INTERVAL_MS 10
+
+#define OVERSAMPLING 8
+#define PWM_CLOCK 64000000UL
+#define PWM_STEPS (PWM_CLOCK / SAMPLE_RATE / OVERSAMPLING)
+#define LEVEL_SHIFT 6
+#define LEVEL_MIDDLE ((uint16_t)(PWM_STEPS / 2) << LEVEL_SHIFT)
+#define LEVEL_FADE_STEP 64
+#define TONE_LEVEL 640
+
+#define DC_SHIFT 6
+#define DC_START (9930UL << DC_SHIFT)
 
 #define PIN (ANALOG_PIN >= 14) ? (ANALOG_PIN - 14) : ANALOG_PIN
 
 RF24 radio(CE_PIN, CSN_PIN);
 
-//******* General Variables ************************
-// Beacon tone generator state
-volatile uint16_t phase = 0;         // Phase accumulator for square-wave beacon tone generation
-volatile uint16_t phaseStep = 1;     // Phase increment per sample; controls beacon tone frequency
-volatile boolean beaconMode = false; // If true, TX sends generated beacon tone instead of ADC audio samples
+const uint8_t gainTable[8] = {1, 2, 3, 5, 8, 16, 32, 64};
 
-// RX/TX isStreaming state
-volatile boolean isStreaming = false; // True when audio stream is active (RX playback running); false when idle/command mode
+volatile uint16_t phase = 0;
+volatile uint16_t phaseStep = 1;
+volatile bool beaconMode = false;
+volatile uint16_t tonePhase = 0;
+volatile uint16_t toneStep = 0;
 
-// ADC configuration for TX sampling
-// byte pin = ANALOG_PIN; // Selected ADC channel index (mapped from Arduino analog pin number)
+volatile bool transmitting = false;
+volatile bool isStreaming = false;
+volatile uint8_t pauseCntr = 0;
+volatile uint8_t bufCtr = 0;
 
-// RX stream watchdog + scheduling
-volatile byte pauseCntr = 0; // Counts consecutive "no payload" checks; if too high, stop isStreaming and mute output
-volatile byte bufCtr = 0;    // Divider counter for TIMER1_CAPT ISR; calls handleRadio() every N ticks
+volatile bool msgReady = false;
+volatile uint8_t messageBuffer[BUFFER_SIZE];
 
-// Message/command passing
-volatile bool msgReady = false;         // Set true when a PROTOCOL_HEADER packet was received and copied into messageBuffer
-volatile uint8_t messageBuffer[BUFFER_SIZE]; // Last received command/message payload
+volatile uint8_t intCount = 0;
+volatile uint8_t buffCount = 0;
+volatile bool buffEmpty[2] = {true, true};
+volatile bool whichBuff = false;
+uint8_t buffer[2][BUFFER_SIZE];
 
-// Double buffer for audio samples (32 bytes per payload)
-// intCount/buffCount are indices inside the current buffer, whichBuff selects which of the two buffers is active.
-volatile byte intCount = 0;                   // RX playback sample index within buffer[whichBuff] (0..BUFFER_SIZE-1)
-volatile byte buffCount = 0;                  // TX capture sample index within buffer[whichBuff] (0..BUFFER_SIZE-1)
-volatile boolean buffEmpty[2] = {true, true}; // Per-buffer state: true = empty/free, false = full/ready
-volatile boolean whichBuff = false;           // Active buffer selector: 0 or 1 (toggles to implement double buffering)
-byte buffer[2][BUFFER_SIZE];              // Two audio payload buffers; each holds one RF payload of audio samples
+volatile uint8_t gain = 8;
 
-// Volume control
-volatile char volMod = -1; // Volume shift: negative = right shift (quieter), positive = left shift (louder)
+uint16_t level = LEVEL_MIDDLE;
+uint16_t target = LEVEL_MIDDLE;
+int16_t slope = 0;
+uint8_t levelError = 0;
+
+uint16_t sampleSum = 0;
+uint16_t sampleReady = 0;
+uint8_t sampleCount = 0;
+uint32_t dcLevel = DC_START;
 
 struct RadioLock
 {
@@ -52,80 +67,132 @@ struct RadioLock
     {
         ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
         {
-            saved = TIMSK1;
-            TIMSK1 = 0;
+            saved = TIMSK2 & (1 << OCIE2B);
+            TIMSK2 &= ~(1 << OCIE2B);
         }
     }
 
     ~RadioLock()
     {
-        TIMSK1 = saved;
+        ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+        {
+            TIMSK2 |= saved;
+        }
     }
 };
 
-/*****************************************************************************************************************************/
-/************************************************* General Section ***********************************************************/
+void stopSampling()
+{
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        TIMSK2 = 0;
+        slope = 0;
+    }
+}
 
 void receive()
 {
-    TIMSK1 = 0;
-    TCCR1A &= ~(1 << COM1A1);
+    stopSampling();
+    transmitting = false;
+    ADCSRA = 0;
+    ADCSRB = 0;
+
     isStreaming = false;
     pauseCntr = 0;
     bufCtr = 0;
     intCount = 0;
-    ADCSRA = 0;                             // Disable Analog to Digital Converter (ADC)
-    ADCSRB = 0;                             // Disable Analog to Digital Converter (ADC)
-    buffEmpty[0] = 1;                       // Set the buffers to empty
-    buffEmpty[1] = 1;                       // Set the buffers to empty
-    ICR1 = F_CPU / SAMPLE_RATE;             // Timer running at normal sample rate speed
-    radio.openWritingPipe(pipes[0]);        // Set up writing pipes
-    radio.openReadingPipe(1, pipes[1]);     // Set up writing pipes
-    radio.startListening();                 // Exit sending mode
-    TIMSK1 = _BV(ICIE1);                    // Enable the capture interrupt vector (handles buffering and starting of
+    buffEmpty[0] = true;
+    buffEmpty[1] = true;
+
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        level = LEVEL_MIDDLE;
+        target = LEVEL_MIDDLE;
+        slope = 0;
+    }
+
+    radio.openWritingPipe(pipes[0]);
+    radio.openReadingPipe(1, pipes[1]);
+    radio.startListening();
+    TIMSK2 = (1 << OCIE2A) | (1 << OCIE2B);
 }
 
 void transmit()
-{   
-    TIMSK1 = 0;
-    radio.stopListening();                    // Enter transmit mode on the radio
+{
+    stopSampling();
+    radio.stopListening();
     radio.flush_tx();
-    radio.openWritingPipe(pipes[1]);          // Set up reading and writing pipes
+    radio.openWritingPipe(pipes[1]);
     radio.openReadingPipe(1, pipes[0]);
 
-    buffCount = 0;
     isStreaming = false;
+    buffCount = 0;
     buffEmpty[0] = true;
-    buffEmpty[1] = true; // Set some variables
+    buffEmpty[1] = true;
 
-    pinMode(SPEAKER_PIN, INPUT);            // Disable the speaker pin
-    ADMUX = (PIN & 0x07) | (1 << REFS0);    // Enable the ADC PIN and set 5v Analog Reference
-    ICR1 = F_CPU / SAMPLE_RATE - 1;         // Timer counts from 0 to this value
-    TCCR1A &= ~((1 << COM1A1));             // Disable output to speaker
-    ADMUX |= (1 << ADLAR);                  // Left-shift result so only high byte needs to be read
-    ADCSRB |= (1 << ADTS0) | (1 << ADTS2);  // Attach ADC start to TIMER1 Capture interrupt flag
-    ADCSRA = (1 << ADPS2);
-    ADCSRA |= (1 << ADEN) | (1 << ADATE);   // ADC Enable, Auto-trigger enable
-    TIMSK1 = (1 << OCIE1B) | (1 << OCIE1A); // Enable the TIMER1 COMPA and COMPB interrupts
+    ADMUX = (1 << REFS0) | ((PIN) & 0x07);
+    ADCSRB = 0;
+    ADCSRA = (1 << ADEN) | (1 << ADPS2);
+    ADCSRA |= (1 << ADSC);
+
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        OCR1A = PWM_STEPS / 2;
+        sampleSum = 0;
+        sampleCount = 0;
+        sampleReady = dcLevel >> DC_SHIFT;
+        transmitting = true;
+    }
+
+    TIMSK2 = (1 << OCIE2A) | (1 << OCIE2B);
 }
 
-void RadioBegin()
+void audioBegin()
 {
-    radio.begin();
-    radio.setAutoAck(0);                   // Disable ACKnowledgement packets
-    radio.setRetries(0, 0);                // Set the number of retry attempts and delay between retry attempts
+    pinMode(SPEAKER_PIN, OUTPUT);
+
+    TCKCSR |= (1 << F2XEN);
+    delayMicroseconds(50);
+    TCKCSR |= (1 << TC2XS1);
+
+    ICR1 = PWM_STEPS - 1;
+    OCR1A = 0;
+    TCCR1A = (1 << COM1A1) | (1 << WGM11);
+    TCCR1B = (1 << WGM13) | (1 << WGM12) | (1 << CS10);
+
+    for (uint16_t i = 0; i <= PWM_STEPS / 2; i++)
+    {
+        OCR1A = i;
+        delayMicroseconds(100);
+    }
+
+    TIMSK1 = (1 << TOIE1);
+
+    TCCR2A = (1 << WGM21);
+    TCCR2B = (1 << CS21) | (1 << CS20);
+    OCR2A = F_CPU / 32 / SAMPLE_RATE - 1;
+    OCR2B = OCR2A / 2;
+}
+
+bool radioBegin()
+{
+    stopSampling();
+    bool ok = radio.begin();
+    radio.setAutoAck(0);
+    radio.setRetries(0, 0);
     radio.setCRCLength(RF24_CRC_16);
+    return ok;
+}
 
-    TCCR1A = (1 << COM1A1) | (1 << WGM11);              // Enable the timer port/pin as output
-    TCCR1B = (1 << WGM13) | (1 << WGM12) | (1 << CS10); // FPWM, 585.93035 Hz
-    ICR1 = F_CPU / SAMPLE_RATE - 1;                     // Timer will count up to this value from 0;
-
-    receive(); // Start listening for transmissions
+bool isRadioHealthy(uint8_t expectedChannel)
+{
+    RadioLock lock;
+    return radio.isChipConnected() && radio.getChannel() == expectedChannel;
 }
 
 void sendMessage(const uint8_t *packet)
 {
-    TIMSK1 = 0;
+    stopSampling();
     radio.stopListening();
     radio.openWritingPipe(pipes[1]);
     radio.flush_tx();
@@ -139,12 +206,12 @@ void sendMessage(const uint8_t *packet)
     receive();
 }
 
-bool isMessage(const byte *packet)
+bool isMessage(const uint8_t *packet)
 {
     return packet[0] == PROTOCOL_HEADER && packet[1] == 'S' && packet[2] == 'O' && packet[3] == 'S';
 }
 
-void storeMessage(const byte *packet)
+void storeMessage(const uint8_t *packet)
 {
     for (uint8_t i = 0; i < BUFFER_SIZE; i++)
         messageBuffer[i] = packet[i];
@@ -155,209 +222,229 @@ bool readMessage(uint8_t *out)
 {
     bool ready = false;
 
-    cli();
-    if (msgReady)
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
     {
-        for (uint8_t i = 0; i < BUFFER_SIZE; i++)
-            out[i] = messageBuffer[i];
-        msgReady = false;
-        ready = true;
+        if (msgReady)
+        {
+            for (uint8_t i = 0; i < BUFFER_SIZE; i++)
+                out[i] = messageBuffer[i];
+            msgReady = false;
+            ready = true;
+        }
     }
-    sei();
 
     return ready;
 }
 
-void rampDown()
+uint16_t phaseStepFor(uint16_t hz)
 {
-    uint16_t step = 400;
-    uint16_t target = 0;
-    uint16_t cur = OCR1A;
-
-    if (cur > target)
-    {
-        while (cur > target + step)
-        {
-            cur -= step;
-            OCR1A = cur;
-            delayMicroseconds(100);
-        }
-    }
-
-    OCR1A = target;
+    uint16_t step = (((uint32_t)hz << 16) + SAMPLE_RATE / 2) / SAMPLE_RATE;
+    return step ? step : 1;
 }
 
 void setBeaconMode(bool enabled)
 {
-    cli();
-    beaconMode = enabled;
-    phase = 0;
-    sei();
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        beaconMode = enabled;
+        phase = 0;
+    }
 }
 
 void setBeaconTone(uint16_t hz)
 {
-    uint32_t step = (((uint32_t)hz << 16) + (SAMPLE_RATE / 2)) / (uint32_t)SAMPLE_RATE;
-    if (step == 0)
-        step = 1;
-    cli();
-    phaseStep = step;
-    sei();
+    uint16_t step = phaseStepFor(hz);
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        phaseStep = step;
+    }
 }
 
-void setVolume(char vol)
+void playTone(uint16_t hz, uint16_t durationMs)
 {
-    volMod = vol - 4;
+    uint16_t step = phaseStepFor(hz);
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        tonePhase = 0;
+        toneStep = step;
+    }
+    delay(durationMs);
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        toneStep = 0;
+    }
 }
 
-/*****************************************************************************************************************************/
-/****************************************** Reception (RX) Section ***********************************************************/
+void setVolume(uint8_t volume)
+{
+    gain = gainTable[volume & 7];
+}
 
 void handleRadio()
 {
-    if (buffEmpty[!whichBuff] && isStreaming) // If in RX mode and a buffer is empty, load it
+    if (isStreaming)
     {
+        uint8_t next = !whichBuff;
+        if (!buffEmpty[next])
+            return;
+
         if (radio.available())
         {
-            boolean notWhichBuff = !whichBuff;              // Grab the changing value of which buffer is not being read before enabling nested interrupts
-            TIMSK1 &= ~(1 << ICIE1);                        // Disable this interrupt so it is not triggered while still running (this may take a while)
-            sei();                                          // Enable nested interrupts (other interrupts can interrupt this one)
-            radio.read(&buffer[notWhichBuff], BUFFER_SIZE); // Read the payload from the radio
-            if (isMessage(buffer[notWhichBuff]))
-                storeMessage(buffer[notWhichBuff]);
+            radio.read(&buffer[next], BUFFER_SIZE);
+            if (isMessage(buffer[next]))
+                storeMessage(buffer[next]);
             else
-                buffEmpty[notWhichBuff] = false;            // Indicate that a buffer is now full and ready to play
-            TIMSK1 |= (1 << ICIE1);                         // Finished, re-enable the interrupt vector that runs this function
-            pauseCntr = 0;                                  // For disabling speaker when no data is being received
+                buffEmpty[next] = false;
+            pauseCntr = 0;
+        }
+        else if (++pauseCntr > STREAM_TIMEOUT_CHECKS)
+        {
+            pauseCntr = 0;
+            isStreaming = false;
+            digitalWrite(LED_PIN, LOW);
+        }
+    }
+    else if (radio.available())
+    {
+        radio.read(&buffer[0], BUFFER_SIZE);
+
+        if (isMessage(buffer[0]))
+        {
+            storeMessage(buffer[0]);
         }
         else
         {
-            pauseCntr++; // No payload available, keep track of how many for disabling the speaker
+            pauseCntr = 0;
+            isStreaming = true;
+            digitalWrite(LED_PIN, HIGH);
         }
+    }
+}
 
-        if (pauseCntr > STREAM_TIMEOUT_CHECKS)
+void sendAudio()
+{
+    uint8_t next = !whichBuff;
+    if (buffEmpty[next])
+        return;
+
+    radio.startFastWrite(&buffer[next], BUFFER_SIZE, 1);
+    buffEmpty[next] = true;
+}
+
+static inline void setLevel(uint16_t value)
+{
+    level = target;
+    slope = (int16_t)(value - target) / OVERSAMPLING;
+    target = value;
+}
+
+static inline void playSample()
+{
+    if (toneStep)
+    {
+        tonePhase += toneStep;
+        setLevel((tonePhase & 0x8000) ? LEVEL_MIDDLE + TONE_LEVEL : LEVEL_MIDDLE - TONE_LEVEL);
+        return;
+    }
+
+    if (isStreaming && !buffEmpty[whichBuff])
+    {
+        int16_t sample = (int16_t)buffer[whichBuff][intCount] - 128;
+        setLevel(LEVEL_MIDDLE + sample * gain);
+
+        if (++intCount >= BUFFER_SIZE)
         {
-            pauseCntr = 0;       // Reset the failure counter
-            isStreaming = false; // Indicate that isStreaming is stopped
-
-            digitalWrite(LED_PIN, LOW); // Disable LED indicator
-
-            TIMSK1 &= ~((1 << TOIE1)); // Disable the TIMER1 overflow vector (playback)
-            TCCR1A &= ~(1 << COM1A1);  // Disable speaker output
+            intCount = 0;
+            buffEmpty[whichBuff] = true;
+            whichBuff = !whichBuff;
         }
+        return;
     }
-    else if (!isStreaming) // If not actively reading a stream, read commands instead
-    {
-        if (radio.available())
-        {                                        // If a payload is available
-            TIMSK1 &= ~(1 << ICIE1);             // Since this is called from an interrupt, disable it
-            sei();                               // Enable global interrupts (nested interrupts) Other interrupts can interrupt this one
-            radio.read(&buffer[0], BUFFER_SIZE); // Read the payload into the buffer
 
-            // Additional commands can be added here for controlling other things via radio command
-            if (isMessage(buffer[0]))
-            {
-                storeMessage(buffer[0]);
-            }
-            else
-            {
-                isStreaming = true;           // If not a command, treat as audio data, enable isStreaming
-                digitalWrite(LED_PIN, HIGH);  // Enable LED indicator
-                pinMode(SPEAKER_PIN, OUTPUT); // Enable the speaker pin
-                TCCR1A |= (1 << COM1A1);      // Enable output to speaker pin
-                TIMSK1 |= (1 << TOIE1);       // Enable the overflow vector
-            }
-
-            TIMSK1 |= (1 << ICIE1); // Finished: Re-enable the interrupt that runs this function.
-        }
-    }
-}
-
-ISR(TIMER1_CAPT_vect)
-{
-    // This interrupt checks for data
-    bufCtr++;
-
-    if (bufCtr >= 8) // Every N times, do this
-    {
-        handleRadio(); // Check for incoming radio data if not transmitting
-        bufCtr = 0;    // Reset this counter
-    }
-}
-
-// Receiving interrupt
-ISR(TIMER1_OVF_vect)
-{
-    // This interrupt vector loads received audio samples into the timer register
-    if (buffEmpty[whichBuff]) // Return if both buffers are empty
-    {
+    if (isStreaming)
         whichBuff = !whichBuff;
-    }
+
+    if (target > LEVEL_MIDDLE + LEVEL_FADE_STEP)
+        setLevel(target - LEVEL_FADE_STEP);
+    else if (target < LEVEL_MIDDLE - LEVEL_FADE_STEP)
+        setLevel(target + LEVEL_FADE_STEP);
     else
-    {
-        /*************** Standard 8-Bit Audio Playback ********************/
-        // Load an audio sample into the timer compare register
-        if (volMod < 0)
-        {
-            OCR1A = (buffer[whichBuff][intCount] >> volMod * -1); // Output to speaker at a set volume
-        }
-        else
-        {
-            OCR1A = buffer[whichBuff][intCount] << volMod;
-        }
-
-        intCount++; // Keep track of how many samples have been loaded
-
-        if (intCount >= BUFFER_SIZE)
-        {                                // If the buffer is empty, do the following
-            intCount = 0;                // Reset the sample count
-            buffEmpty[whichBuff] = true; // Indicate which buffer is empty
-            whichBuff = !whichBuff;      // Switch buffers to read from
-        }
-    }
+        setLevel(LEVEL_MIDDLE);
 }
 
-/*****************************************************************************************************************************/
-/*************************************** Transmission (TX) Section ***********************************************************/
-
-// Transmission sending interrupt
-// This interrupt vector sends the samples when a buffer is filled
-ISR(TIMER1_COMPA_vect)
+static inline void captureSample()
 {
-    if (!buffEmpty[!whichBuff])
-    {                                                                // If a buffer is ready to be sent
-        boolean notWhichBuff = !whichBuff;                           // Get the buffer # before allowing nested interrupts
-        TIMSK1 &= ~(1 << OCIE1A);                                    // Disable this interrupt vector
-        sei();                                                       // Enable global interrupts
-        radio.startFastWrite(&buffer[notWhichBuff], BUFFER_SIZE, 1); // Do an IRQ friendly radio write
-        cli();                                                       // Disable global interrupts
-        buffEmpty[notWhichBuff] = 1;                                 // Mark the buffer as empty
-        TIMSK1 |= (1 << OCIE1A);
-    }
-}
+    uint8_t value;
 
-// Transmission buffering interrupt
-// This interrupt vector captures the ADC values and stores them in a buffer
-ISR(TIMER1_COMPB_vect)
-{
-    // 8-bit samples
     if (beaconMode)
     {
         phase += phaseStep;
-        buffer[whichBuff][buffCount] = (phase & 0x8000) ? 255 : 0;
+        value = (phase & 0x8000) ? 255 : 0;
     }
     else
     {
-        buffer[whichBuff][buffCount] = ADCH;
+        dcLevel -= dcLevel >> DC_SHIFT;
+        dcLevel += sampleReady;
+        int16_t audio = (int16_t)(sampleReady - (uint16_t)(dcLevel >> DC_SHIFT)) >> 6;
+        if (audio > 127)
+            audio = 127;
+        if (audio < -128)
+            audio = -128;
+        value = audio + 128;
     }
-    buffCount++;
 
-    // In 8-bit mode, do this every 32 samples
-    if (buffCount >= BUFFER_SIZE)
+    buffer[whichBuff][buffCount] = value;
+
+    if (++buffCount >= BUFFER_SIZE)
     {
-        // Both modes
-        buffCount = 0;                 // Reset the sample counter
-        buffEmpty[!whichBuff] = false; // Indicate which bufffer is ready to send
-        whichBuff = !whichBuff;        // Switch buffers and load the other one
+        buffCount = 0;
+        buffEmpty[whichBuff] = false;
+        whichBuff = !whichBuff;
     }
+}
+
+ISR(TIMER1_OVF_vect)
+{
+    if (transmitting)
+    {
+        sampleSum += ADC;
+        ADCSRA |= (1 << ADSC);
+        if (++sampleCount >= OVERSAMPLING)
+        {
+            sampleReady = sampleSum;
+            sampleSum = 0;
+            sampleCount = 0;
+        }
+    }
+    else
+    {
+        level += slope;
+        uint16_t value = level + levelError;
+        levelError = value & ((1 << LEVEL_SHIFT) - 1);
+        OCR1A = value >> LEVEL_SHIFT;
+    }
+}
+
+ISR(TIMER2_COMPA_vect)
+{
+    if (transmitting)
+        captureSample();
+    else
+        playSample();
+}
+
+ISR(TIMER2_COMPB_vect)
+{
+    if (!transmitting && ++bufCtr < RADIO_POLL_TICKS)
+        return;
+    bufCtr = 0;
+
+    TIMSK2 &= ~(1 << OCIE2B);
+    sei();
+    if (transmitting)
+        sendAudio();
+    else
+        handleRadio();
+    cli();
+    TIMSK2 |= (1 << OCIE2B);
 }

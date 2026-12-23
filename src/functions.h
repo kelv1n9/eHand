@@ -1,6 +1,5 @@
 #include "EncButton.h"
 #include "DataTransfer.h"
-#include <TimerFreeTone.h>
 #include <EEPROM.h>
 #include <Vcc.h>
 
@@ -21,7 +20,7 @@
 #endif
 
 #define NAME "eHand"
-#define VERSION "2.3.0"
+#define VERSION "2.4.0"
 
 // PINS
 #define LED_PIN 6
@@ -37,6 +36,8 @@
 #define LED_BLINK_MS 10000
 #define SAVE_DELAY_MS 10000
 #define PTT_RELEASE_MS 50
+#define TX_LIMIT_MS 120000
+#define RADIO_CHECK_MS 1000
 
 // Beacon
 #define BEACON_TONE 500
@@ -54,7 +55,7 @@
 #define SOS_FREQ 800
 #define SOS_TIME_UNIT 100
 
-const uint8_t channels[] = {25, 50, 78};
+const uint8_t channels[] = {24, 50, 73};
 #define CHANNEL_COUNT (sizeof(channels) / sizeof(channels[0]))
 
 Vcc vcc(1);
@@ -88,6 +89,7 @@ uint8_t txPowerIdx = 2;
 uint16_t beaconPeriod = 1000;
 uint32_t nextBlinkAt;
 uint32_t releaseAt;
+uint32_t txStartedAt;
 uint32_t configLastChangeTime;
 
 uint8_t receivedPacket[BUFFER_SIZE];
@@ -556,19 +558,19 @@ struct SOSPlayer
         switch (step)
         {
         case 0:
-            TimerFreeTone(9, SOS_FREQ, SOS_TIME_UNIT, 1);
+            playTone(SOS_FREQ, SOS_TIME_UNIT);
             tNext = millis() + SOS_TIME_UNIT + 3 * SOS_TIME_UNIT;
             step = 1;
             break;
 
         case 1:
-            TimerFreeTone(9, SOS_FREQ, 3 * SOS_TIME_UNIT, 1);
+            playTone(SOS_FREQ, 3 * SOS_TIME_UNIT);
             tNext = millis() + SOS_TIME_UNIT + 3 * SOS_TIME_UNIT;
             step = 2;
             break;
 
         case 2:
-            TimerFreeTone(9, SOS_FREQ, SOS_TIME_UNIT, 1);
+            playTone(SOS_FREQ, SOS_TIME_UNIT);
             tNext = millis() + SOS_TIME_UNIT;
             step = 3;
             break;
@@ -607,6 +609,7 @@ void loadSettings()
 {
     EEPROM.get(0, config);
 
+    Settings stored = config;
     bool channelOk = false;
     for (uint8_t i = 0; i < CHANNEL_COUNT; i++)
     {
@@ -618,32 +621,76 @@ void loadSettings()
         }
     }
 
-    bool ok = (config.volume <= 7) &&
-              (config.dataRateIdx <= 2) &&
-              channelOk &&
-              (config.txPowerIdx <= 3) &&
-              (config.rogerEnabled <= 1);
-
-    if (!ok)
-    {
-        config.volume = volume;
-        config.dataRateIdx = dataRateIdx;
+    if (!channelOk)
         config.channel = channel;
+    if (config.volume > maxVolume)
+        config.volume = volume;
+    if (config.dataRateIdx > 2)
+        config.dataRateIdx = dataRateIdx;
+    if (config.txPowerIdx > 3)
         config.txPowerIdx = txPowerIdx;
+    if (config.rogerEnabled > 1)
         config.rogerEnabled = rogerEnabled ? 1 : 0;
+
+    if (memcmp(&stored, &config, sizeof(config)) != 0)
         EEPROM.put(0, config);
-    }
 
     volume = config.volume;
     dataRateIdx = config.dataRateIdx;
     channel = config.channel;
     txPowerIdx = config.txPowerIdx;
     rogerEnabled = (config.rogerEnabled != 0);
+}
 
+void applySettings()
+{
     applyChannel();
     applyDataRate();
     applyTxPower();
     applyVolume();
+}
+
+void startRadio()
+{
+    bool ok = radioBegin();
+    applySettings();
+    receive();
+    if (!ok)
+        DBG("Radio not responding\n");
+}
+
+void checkRadio()
+{
+    static uint32_t checkedAt = 0;
+
+    if (transmitting || millis() - checkedAt < RADIO_CHECK_MS)
+        return;
+
+    checkedAt = millis();
+    if (!isRadioHealthy(channel))
+    {
+        DBG("Radio restart\n");
+        startRadio();
+    }
+}
+
+void startTransmit()
+{
+    transmit();
+    digitalWrite(LED_PIN, isInvisibleMode ? LOW : HIGH);
+    isTx = true;
+    txStartedAt = millis();
+    DBG("Transmitting...\n");
+}
+
+void stopTransmit()
+{
+    blinker.stop();
+    receive();
+    isTx = false;
+    pttLocked = false;
+    releasePending = false;
+    DBG("Receiving...\n");
 }
 
 void saveSettings()
@@ -658,7 +705,7 @@ void saveSettings()
 
 void playRogerBeep()
 {
-    TimerFreeTone(9, 1123, 80, 1);
+    playTone(1123, 80);
     delay(10);
-    TimerFreeTone(9, 865, 80, 1);
+    playTone(865, 80);
 }
