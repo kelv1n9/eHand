@@ -20,7 +20,7 @@
 #endif
 
 #define NAME "eHand"
-#define VERSION "2.4.0"
+#define VERSION "2.4.1"
 
 // PINS
 #define LED_PIN 6

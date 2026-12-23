@@ -20,6 +20,7 @@
 
 #define DC_SHIFT 6
 #define DC_START (9930UL << DC_SHIFT)
+#define HUM_SHIFT 6
 
 #define PIN (ANALOG_PIN >= 14) ? (ANALOG_PIN - 14) : ANALOG_PIN
 
@@ -58,6 +59,7 @@ uint16_t sampleSum = 0;
 uint16_t sampleReady = 0;
 uint8_t sampleCount = 0;
 uint32_t dcLevel = DC_START;
+int32_t humLevel[BUFFER_SIZE];
 
 struct RadioLock
 {
@@ -80,6 +82,18 @@ struct RadioLock
         }
     }
 };
+
+void speakerOn()
+{
+    pinMode(SPEAKER_PIN, OUTPUT);
+    TCCR1A |= (1 << COM1A1);
+}
+
+void speakerOff()
+{
+    TCCR1A &= ~(1 << COM1A1);
+    pinMode(SPEAKER_PIN, INPUT);
+}
 
 void stopSampling()
 {
@@ -109,7 +123,9 @@ void receive()
         level = LEVEL_MIDDLE;
         target = LEVEL_MIDDLE;
         slope = 0;
+        OCR1A = PWM_STEPS / 2;
     }
+    speakerOn();
 
     radio.openWritingPipe(pipes[0]);
     radio.openReadingPipe(1, pipes[1]);
@@ -120,6 +136,7 @@ void receive()
 void transmit()
 {
     stopSampling();
+    speakerOff();
     radio.stopListening();
     radio.flush_tx();
     radio.openWritingPipe(pipes[1]);
@@ -137,7 +154,6 @@ void transmit()
 
     ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
     {
-        OCR1A = PWM_STEPS / 2;
         sampleSum = 0;
         sampleCount = 0;
         sampleReady = dcLevel >> DC_SHIFT;
@@ -193,6 +209,7 @@ bool isRadioHealthy(uint8_t expectedChannel)
 void sendMessage(const uint8_t *packet)
 {
     stopSampling();
+    speakerOff();
     radio.stopListening();
     radio.openWritingPipe(pipes[1]);
     radio.flush_tx();
@@ -385,7 +402,11 @@ static inline void captureSample()
     {
         dcLevel -= dcLevel >> DC_SHIFT;
         dcLevel += sampleReady;
-        int16_t audio = (int16_t)(sampleReady - (uint16_t)(dcLevel >> DC_SHIFT)) >> 6;
+        int16_t audio = sampleReady - (uint16_t)(dcLevel >> DC_SHIFT);
+        int32_t hum = humLevel[buffCount];
+        int16_t periodic = hum >> HUM_SHIFT;
+        humLevel[buffCount] = hum + audio - periodic;
+        audio = ((int32_t)audio - periodic) >> 6;
         if (audio > 127)
             audio = 127;
         if (audio < -128)
