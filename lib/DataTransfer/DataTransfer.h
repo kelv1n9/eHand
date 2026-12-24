@@ -17,35 +17,34 @@
 #define END_INTERVAL_MS 3
 
 #define RING_SLOTS 16
-#define RING_START 6
-#define RING_TOLERANCE 2
+#define RING_START 7
+#define RING_TOLERANCE 3
 #define CONCEAL_PACKETS 4
 #define CONCEAL_START 3
 #define SLOT_EMPTY 0
 #define SLOT_REAL 1
 #define SLOT_GUESSED 2
-#define PITCH_MIN 32
-#define PITCH_MAX 128
-#define PITCH_WINDOW 32
-#define HISTORY_PACKETS 6
-#define HISTORY_SAMPLES (HISTORY_PACKETS * PACKET_SAMPLES)
+#define PITCH_MIN 40
+#define PITCH_MAX 156
+#define PITCH_WINDOW 40
 #define JOINT_SAMPLES 8
 
 #define MESSAGE_REPEATS 20
 #define MESSAGE_INTERVAL_MS 10
 
-#define OVERSAMPLING 8
+#define OVERSAMPLING 4
 #define PWM_CLOCK 64000000UL
 #define PWM_STEPS (PWM_CLOCK / SAMPLE_RATE / OVERSAMPLING)
-#define LEVEL_SHIFT 6
+#define LEVEL_SHIFT 5
 #define LEVEL_MIDDLE ((uint16_t)(PWM_STEPS / 2) << LEVEL_SHIFT)
 #define LEVEL_FADE_STEP 64
-#define TONE_LEVEL 640
+#define TONE_LEVEL 512
 
 #define DC_SHIFT 3
 #define DC_START (9930UL << DC_SHIFT)
-#define HUM_SHIFT 6
-#define HUM_STEP 4096
+#define HUM_SHIFT 10
+#define HUM_FAST 4
+#define HUM_RESUME 8
 #define QUIET_CHANGE (640UL * PACKET_SAMPLES)
 #define QUIET_PACKETS 16
 
@@ -53,7 +52,7 @@
 
 RF24 radio(CE_PIN, CSN_PIN);
 
-const uint8_t gainTable[8] = {1, 2, 3, 5, 8, 16, 32, 64};
+const uint8_t gainTable[8] = {1, 2, 4, 6, 10, 19, 38, 77};
 
 volatile uint16_t phase = 0;
 volatile uint16_t phaseStep = 1;
@@ -88,8 +87,10 @@ uint8_t playCount = 0;
 uint8_t playLength = 0;
 volatile uint8_t lostPackets = 0;
 bool playSilence = false;
+uint8_t history[256];
+volatile uint8_t historyEnd = 0;
 
-volatile uint8_t gain = 8;
+volatile uint8_t gain = 10;
 
 uint16_t level = LEVEL_MIDDLE;
 uint16_t target = LEVEL_MIDDLE;
@@ -106,6 +107,8 @@ uint32_t packetChange = 0;
 int16_t voiceMiddle = 0;
 int16_t voiceBefore = 0;
 uint8_t quietPackets = 0;
+uint8_t humRate = HUM_FAST;
+uint16_t humPackets = 0;
 
 struct RadioLock
 {
@@ -220,6 +223,8 @@ void transmit()
 
     isStreaming = false;
     buffCount = 0;
+    if (humRate > HUM_RESUME)
+        humRate = HUM_RESUME;
     buffEmpty[0] = true;
     buffEmpty[1] = true;
 
@@ -430,44 +435,80 @@ void handlePacket(const uint8_t *packet)
     }
 }
 
-uint16_t pitchDifference(const uint8_t *recent, uint8_t lag)
+static inline int16_t limitTo(int32_t value, int16_t limit)
 {
-    const uint8_t *past = recent - lag;
+    if (value > limit)
+        return limit;
+    if (value < -limit)
+        return -limit;
+    return value;
+}
+
+static inline uint8_t packSample(int16_t sample)
+{
+    uint8_t sign = 0;
+    if (sample < 0)
+    {
+        sign = 0x80;
+        sample = -sample;
+    }
+
+    uint16_t size = (uint16_t)sample + 132;
+    uint8_t range = 7;
+    for (uint16_t edge = 0x4000; range && size < edge; edge >>= 1)
+        range--;
+
+    return sign | range << 4 | ((size >> (range + 3)) & 15);
+}
+
+static inline int16_t unpackSample(uint8_t code)
+{
+    uint16_t size = ((((code & 15) << 3) + 132) << ((code >> 4) & 7)) - 132;
+    return (code & 0x80) ? -(int16_t)size : size;
+}
+
+uint16_t pitchDifference(uint8_t end, uint8_t lag)
+{
     uint16_t difference = 0;
+    uint8_t recent = end;
+    uint8_t past = end - lag;
 
     for (uint8_t i = 0; i < PITCH_WINDOW; i += 2)
     {
-        uint8_t a = recent[i];
-        uint8_t b = past[i];
+        recent -= 2;
+        past -= 2;
+        uint8_t a = history[recent];
+        uint8_t b = history[past];
         difference += a > b ? a - b : b - a;
     }
 
     return difference;
 }
 
-uint8_t findPitch(const uint8_t *history)
+uint8_t findPitch()
 {
-    const uint8_t *recent = history + HISTORY_SAMPLES - PITCH_WINDOW;
+    uint8_t end = historyEnd;
     uint16_t best = 0xFFFF;
-    uint8_t pitch = PITCH_MIN;
+    uint8_t coarse = PITCH_MIN;
 
-    for (uint8_t lag = PITCH_MIN; lag <= PITCH_MAX; lag += 2)
+    for (uint8_t lag = PITCH_MIN; lag <= PITCH_MAX; lag += 3)
     {
-        uint16_t difference = pitchDifference(recent, lag);
+        uint16_t difference = pitchDifference(end, lag);
         if (difference < best)
         {
             best = difference;
-            pitch = lag;
+            coarse = lag;
         }
     }
 
-    uint8_t coarse = pitch;
-    if (coarse > PITCH_MIN && pitchDifference(recent, coarse - 1) < best)
+    uint8_t pitch = coarse;
+    uint16_t shorter = pitchDifference(end, coarse - 1);
+    if (shorter < best)
     {
-        best = pitchDifference(recent, coarse - 1);
+        best = shorter;
         pitch = coarse - 1;
     }
-    if (pitchDifference(recent, coarse + 1) < best)
+    if (pitchDifference(end, coarse + 1) < best)
         pitch = coarse + 1;
 
     return pitch;
@@ -479,32 +520,43 @@ void guessPacket(uint8_t seq)
 
     if (lostPackets >= CONCEAL_PACKETS)
     {
-        memset(ring[slot], 128, PACKET_SAMPLES);
+        memset(ring[slot], 0, PACKET_SAMPLES);
         return;
     }
 
-    uint8_t history[HISTORY_SAMPLES];
-    for (uint8_t i = 0; i < HISTORY_PACKETS; i++)
-        memcpy(history + i * PACKET_SAMPLES, ring[(uint8_t)(seq - HISTORY_PACKETS + i) % RING_SLOTS], PACKET_SAMPLES);
+    uint8_t pitch = findPitch();
+    uint8_t packetsBack = 1;
+    while (pitch > PACKET_SAMPLES)
+    {
+        pitch -= PACKET_SAMPLES;
+        packetsBack++;
+    }
 
-    const uint8_t *source = history + HISTORY_SAMPLES - findPitch(history);
-    uint8_t scale = lostPackets ? CONCEAL_PACKETS - lostPackets : CONCEAL_PACKETS;
+    uint8_t past = (uint8_t)(seq - packetsBack) % RING_SLOTS;
+    uint8_t at = PACKET_SAMPLES - pitch;
+    uint8_t scale = CONCEAL_PACKETS - lostPackets;
     int16_t guess[PACKET_SAMPLES + 1];
     for (uint8_t i = 0; i <= PACKET_SAMPLES; i++)
-        guess[i] = ((int16_t)source[i] - 128) * scale / CONCEAL_PACKETS;
+    {
+        guess[i] = (unpackSample(ring[past][at]) >> 2) * scale;
+        if (++at >= PACKET_SAMPLES)
+        {
+            at = 0;
+            past = (past + 1) % RING_SLOTS;
+        }
+    }
 
     int16_t jump = 0;
     uint8_t next = (uint8_t)(seq + 1) % RING_SLOTS;
     if (ringState[next] == SLOT_REAL)
-        jump = (int16_t)ring[next][0] - 128 - guess[PACKET_SAMPLES];
+        jump = limitTo((int32_t)unpackSample(ring[next][0]) - guess[PACKET_SAMPLES], 32000);
 
     for (uint8_t i = 0; i < PACKET_SAMPLES; i++)
     {
-        int16_t value = guess[i];
+        int32_t value = guess[i];
         if (i >= PACKET_SAMPLES - JOINT_SAMPLES)
-            value += jump * (i + 1 - (PACKET_SAMPLES - JOINT_SAMPLES)) / (JOINT_SAMPLES + 1);
-        value += 128;
-        ring[slot][i] = value < 0 ? 0 : value > 255 ? 255 : value;
+            value += (int32_t)(jump / (JOINT_SAMPLES + 1)) * (i + 1 - (PACKET_SAMPLES - JOINT_SAMPLES));
+        ring[slot][i] = packSample(limitTo(value, 32600));
     }
 }
 
@@ -562,9 +614,12 @@ void sendAudio()
 
 static inline void setLevel(uint16_t value)
 {
-    level = target;
-    slope = (int16_t)(value - target) / OVERSAMPLING;
-    target = value;
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        level = target;
+        slope = (int16_t)(value - target) / OVERSAMPLING;
+        target = value;
+    }
 }
 
 static inline bool nextPacket()
@@ -626,8 +681,10 @@ static inline void playSample()
         playCount++;
         if (!playSilence)
         {
-            int16_t sample = (int16_t)ring[playSlot][i] - 128;
-            setLevel(LEVEL_MIDDLE + sample * gain);
+            int16_t sample = unpackSample(ring[playSlot][i]);
+            history[historyEnd] = ((uint16_t)sample >> 8) ^ 0x80;
+            historyEnd++;
+            setLevel(LEVEL_MIDDLE + (int16_t)(((int32_t)sample * gain) >> 8));
             return;
         }
     }
@@ -640,21 +697,17 @@ static inline void playSample()
         setLevel(LEVEL_MIDDLE);
 }
 
-static inline int16_t limitTo(int32_t value, int16_t limit)
-{
-    if (value > limit)
-        return limit;
-    if (value < -limit)
-        return -limit;
-    return value;
-}
-
 static inline int16_t cleanVoice()
 {
     dcLevel -= dcLevel >> DC_SHIFT;
-    dcLevel += sampleReady;
+    uint16_t input;
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        input = sampleReady;
+    }
+    dcLevel += input;
 
-    int16_t audio = sampleReady - (uint16_t)(dcLevel >> DC_SHIFT);
+    int16_t audio = input - (uint16_t)(dcLevel >> DC_SHIFT);
     int32_t hum = humLevel[buffCount];
     int16_t voice = limitTo((int32_t)audio - (int16_t)(hum >> HUM_SHIFT), 30000);
 
@@ -663,7 +716,7 @@ static inline int16_t cleanVoice()
     packetChange += change < 0 ? -change : change;
 
     if (quietPackets >= QUIET_PACKETS)
-        humLevel[buffCount] = hum + limitTo(voice, HUM_STEP);
+        humLevel[buffCount] = hum + ((int32_t)voice << (HUM_SHIFT - humRate));
 
     if (buffCount == PACKET_SAMPLES - 1)
     {
@@ -672,6 +725,12 @@ static inline int16_t cleanVoice()
         else if (quietPackets < QUIET_PACKETS)
             quietPackets++;
         packetChange = 0;
+
+        if (quietPackets >= QUIET_PACKETS && humRate < HUM_SHIFT && ++humPackets >> humRate)
+        {
+            humPackets = 0;
+            humRate++;
+        }
     }
 
     int16_t around = ((int32_t)voiceBefore + voice) >> 1;
@@ -679,24 +738,24 @@ static inline int16_t cleanVoice()
     voiceBefore = voiceMiddle;
     voiceMiddle = voice;
 
-    return limitTo((bright * 3 + 128) >> 8, 127);
+    return limitTo(bright * 2, 32600);
 }
 
 static inline void captureSample()
 {
-    uint8_t value;
+    int16_t sample;
 
     if (beaconMode)
     {
         phase += phaseStep;
-        value = (phase & 0x8000) ? 255 : 0;
+        sample = (phase & 0x8000) ? 24000 : -24000;
     }
     else
     {
-        value = cleanVoice() + 128;
+        sample = cleanVoice();
     }
 
-    buffer[whichBuff][buffCount + 1] = value;
+    buffer[whichBuff][buffCount + 1] = packSample(sample);
 
     if (++buffCount >= PACKET_SAMPLES)
     {
@@ -716,7 +775,7 @@ ISR(TIMER1_OVF_vect)
         ADCSRA |= (1 << ADSC);
         if (++sampleCount >= OVERSAMPLING)
         {
-            sampleReady = sampleSum;
+            sampleReady = sampleSum << 1;
             sampleSum = 0;
             sampleCount = 0;
         }
@@ -732,10 +791,15 @@ ISR(TIMER1_OVF_vect)
 
 ISR(TIMER2_COMPA_vect)
 {
+    uint8_t enabled = TIMSK2;
+    TIMSK2 = 0;
+    sei();
     if (transmitting)
         captureSample();
     else
         playSample();
+    cli();
+    TIMSK2 = enabled;
 }
 
 ISR(TIMER2_COMPB_vect)
