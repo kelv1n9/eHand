@@ -11,13 +11,20 @@ void setup()
 #endif
   audioBegin();
   loadSettings();
+  bool linkReset = resetLinkSettings();
   startRadio();
   blinker.begin();
 
   uint16_t volts = vcc.Read_Volts() * 1000;
   DBG("Battery: %u mV\n", volts);
 
-  if (volts > MID_BATT_VOLT)
+  if (linkReset)
+  {
+    blinker.startEx(5, 150, 150, 0, 1000, false);
+    while (millis() < RESET_WAIT_MS && (blinker.active() || digitalRead(PTT_BUTTON_PIN) == LOW))
+      blinker.tick();
+  }
+  else if (volts > MID_BATT_VOLT)
     blinker.startEx(1, 100, 100, 0, 2000, false);
   else if (volts > LOW_BATT_VOLT)
     blinker.startEx(2, 100, 100, 0, 2000, false);
@@ -30,6 +37,12 @@ void loop()
   encoder.tick();
   PTT.tick();
   checkRadio();
+
+  if (beacon.enabled || parrot.enabled || scanner.enabled)
+  {
+    settingsLock.ignoreHold = true;
+    settingsLock.holding = false;
+  }
 
   if (beacon.enabled)
   {
@@ -77,6 +90,8 @@ void loop()
     return;
   }
 
+  settingsLock.tick();
+
   // Power toggle when encoder turned while PTT held
   if (PTT.pressing() && encoder.turn())
   {
@@ -95,8 +110,13 @@ void loop()
   else if (!PTT.pressing() && encoder.turn())
   {
     // Channel toggle when encoder pressed and turned
-    if (encoder.pressing() && !isTx)
+    if (encoder.pressing() && !isTx && !settingsLock.opened)
     {
+      settingsLock.refuse();
+    }
+    else if (encoder.pressing() && !isTx)
+    {
+      settingsLock.touch();
       int newIndex = (int)channelIdx + encoder.dir();
 
       if (newIndex < 0)
@@ -170,8 +190,13 @@ void loop()
     uint8_t nClicks = encoder.getClicks();
 
     // Rate toggle
-    if (nClicks == 1)
+    if (nClicks == 1 && !settingsLock.opened)
     {
+      blinker.startEx(channelIdx + 1, 200, 200, 200, 200, false);
+    }
+    else if (nClicks == 1)
+    {
+      settingsLock.touch();
       dataRateIdx = (dataRateIdx + 1) % 3;
       config.dataRateIdx = dataRateIdx;
       applyDataRate();
@@ -179,8 +204,13 @@ void loop()
       blinker.startEx(dataRateIdx + 1, 200, 200, 200, 200, false);
     }
     // Scanner mode
+    else if (nClicks == 2 && !settingsLock.opened)
+    {
+      settingsLock.refuse();
+    }
     else if (nClicks == 2 && !scanner.enabled)
     {
+      settingsLock.close();
       scanner.enter();
       return;
     }
@@ -196,12 +226,14 @@ void loop()
     // Beacon mode
     else if (nClicks == 4 && !beacon.enabled)
     {
+      settingsLock.close();
       beacon.enter();
       return;
     }
     // Parrot mode
     else if (nClicks == 5 && !parrot.enabled)
     {
+      settingsLock.close();
       parrot.toggle();
       return;
     }

@@ -82,13 +82,13 @@ Notes:
 - **PTT hold**: start transmitting audio (push-to-talk)
 - **PTT release**: return to receive mode (with short release debounce)
 - **Encoder turn** (idle RX): adjust **volume**
-- **Encoder press + turn** (idle RX): change **RF channel**
+- **Encoder press + turn** (idle RX, settings unlocked): change **RF channel**
 - **PTT hold + encoder turn**: change **TX power**
 
 ### Encoder Click Actions (when not transmitting)
 
-- **1 click**: toggle **data rate** (`250k / 1M / 2M`)
-- **2 clicks**: enter **Scanner** mode
+- **1 click**: show the current channel; with settings unlocked, toggle **data rate** (`250k / 1M / 2M`)
+- **2 clicks** (settings unlocked): enter **Scanner** mode
 - **3 clicks**: toggle **Roger Beep**
 - **4 clicks**: enter **Beacon** mode
 - **5 clicks**: toggle **Parrot** mode
@@ -98,6 +98,14 @@ Notes:
 - **PTT held + encoder click(s)**: enables **PTT lock** behavior
 - **Encoder held** while in **Beacon / Scanner / Parrot**: exit that mode
 - **Encoder held + PTT triple-click**: send **SOS** command packet
+
+### Settings Lock
+
+Channel, data rate and scanner are locked so they cannot change by accident.
+
+- **Encoder held for 2 seconds**: unlock, the LED blinks fast; hold again to lock
+- The lock closes by itself after 10 seconds without changes, or when you transmit
+- **PTT held while powering on**: reset to channel `24` and `250 kbps`, the LED blinks 5 times
 
 ---
 

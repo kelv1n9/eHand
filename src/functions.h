@@ -20,7 +20,7 @@
 #endif
 
 #define NAME "eHand"
-#define VERSION "2.5.1"
+#define VERSION "2.6.0"
 
 // PINS
 #define LED_PIN 6
@@ -38,6 +38,11 @@
 #define PTT_RELEASE_MS 50
 #define TX_LIMIT_MS 120000
 #define RADIO_CHECK_MS 1000
+
+// SETTINGS LOCK
+#define UNLOCK_HOLD_MS 2000
+#define UNLOCK_TIME_MS 10000
+#define RESET_WAIT_MS 10000
 
 // Beacon
 #define BEACON_TONE 500
@@ -308,6 +313,76 @@ struct Blinker
     }
 } blinker;
 
+// =========================== SETTINGS LOCK =============================== //
+
+struct SettingsLock
+{
+    bool opened = false;
+    bool ignoreHold = false;
+    bool holding = false;
+    uint32_t heldAt;
+    uint32_t usedAt;
+
+    void open()
+    {
+        opened = true;
+        touch();
+        blinker.stop();
+        DBG("Settings unlocked\n");
+    }
+
+    void close()
+    {
+        if (!opened)
+            return;
+        opened = false;
+        blinker.stop();
+        DBG("Settings locked\n");
+    }
+
+    void touch()
+    {
+        usedAt = millis();
+    }
+
+    void refuse()
+    {
+        if (!blinker.active())
+            blinker.startEx(2, 30, 60, 0, 200, isStreaming);
+    }
+
+    void tick()
+    {
+        if (!encoder.pressing())
+        {
+            holding = false;
+            ignoreHold = false;
+        }
+        else if (PTT.pressing() || encoder.turn())
+        {
+            ignoreHold = true;
+        }
+        else if (!ignoreHold && !holding)
+        {
+            holding = true;
+            heldAt = millis();
+        }
+        else if (!ignoreHold && millis() - heldAt >= UNLOCK_HOLD_MS)
+        {
+            ignoreHold = true;
+            if (opened)
+                close();
+            else
+                open();
+        }
+
+        if (opened && millis() - usedAt >= UNLOCK_TIME_MS)
+            close();
+        if (opened && !blinker.active())
+            blinker.startEx(1, 60, 60, 300, 0, false, true);
+    }
+} settingsLock;
+
 // =========================== BEACON =============================== //
 
 struct Beacon
@@ -470,6 +545,8 @@ struct Scanner
 {
     uint8_t chIdx;
     uint8_t rateIdx;
+    uint8_t homeChannelIdx;
+    uint8_t homeRateIdx;
     uint32_t t_last;
     bool found;
     bool enabled;
@@ -477,6 +554,8 @@ struct Scanner
     void enter()
     {
         enabled = true;
+        homeChannelIdx = channelIdx;
+        homeRateIdx = dataRateIdx;
         chIdx = 0;
         rateIdx = 0;
         found = false;
@@ -488,6 +567,14 @@ struct Scanner
 
     void exit()
     {
+        if (!found)
+        {
+            channelIdx = homeChannelIdx;
+            channel = channels[channelIdx];
+            dataRateIdx = homeRateIdx;
+            applyChannel();
+            applyDataRate();
+        }
         enabled = false;
         found = false;
         blinker.stop();
@@ -642,6 +729,19 @@ void loadSettings()
     rogerEnabled = (config.rogerEnabled != 0);
 }
 
+bool resetLinkSettings()
+{
+    delay(50);
+    if (digitalRead(PTT_BUTTON_PIN) != LOW)
+        return false;
+
+    channelIdx = 0;
+    config.channel = channel = channels[channelIdx];
+    config.dataRateIdx = dataRateIdx = 0;
+    EEPROM.put(0, config);
+    return true;
+}
+
 void applySettings()
 {
     applyChannel();
@@ -676,6 +776,7 @@ void checkRadio()
 
 void startTransmit()
 {
+    settingsLock.close();
     transmit();
     digitalWrite(LED_PIN, isInvisibleMode ? LOW : HIGH);
     isTx = true;
