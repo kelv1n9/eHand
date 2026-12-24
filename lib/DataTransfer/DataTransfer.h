@@ -18,9 +18,12 @@
 #define LEVEL_FADE_STEP 64
 #define TONE_LEVEL 640
 
-#define DC_SHIFT 6
+#define DC_SHIFT 3
 #define DC_START (9930UL << DC_SHIFT)
 #define HUM_SHIFT 6
+#define HUM_STEP 256
+#define QUIET_LEVEL 1280
+#define QUIET_PACKETS 16
 
 #define PIN (ANALOG_PIN >= 14) ? (ANALOG_PIN - 14) : ANALOG_PIN
 
@@ -60,6 +63,10 @@ uint16_t sampleReady = 0;
 uint8_t sampleCount = 0;
 uint32_t dcLevel = DC_START;
 int32_t humLevel[BUFFER_SIZE];
+int16_t voicePeak = 0;
+int16_t voiceMiddle = 0;
+int16_t voiceBefore = 0;
+uint8_t quietPackets = 0;
 
 struct RadioLock
 {
@@ -389,6 +396,48 @@ static inline void playSample()
         setLevel(LEVEL_MIDDLE);
 }
 
+static inline int16_t limitTo(int32_t value, int16_t limit)
+{
+    if (value > limit)
+        return limit;
+    if (value < -limit)
+        return -limit;
+    return value;
+}
+
+static inline int16_t cleanVoice()
+{
+    dcLevel -= dcLevel >> DC_SHIFT;
+    dcLevel += sampleReady;
+
+    int16_t audio = sampleReady - (uint16_t)(dcLevel >> DC_SHIFT);
+    int32_t hum = humLevel[buffCount];
+    int16_t voice = limitTo((int32_t)audio - (int16_t)(hum >> HUM_SHIFT), 30000);
+
+    if (buffCount == 0)
+    {
+        if (voicePeak >= QUIET_LEVEL)
+            quietPackets = 0;
+        else if (quietPackets < QUIET_PACKETS)
+            quietPackets++;
+        voicePeak = 0;
+    }
+
+    int16_t size = voice < 0 ? -voice : voice;
+    if (size > voicePeak)
+        voicePeak = size;
+
+    if (quietPackets >= QUIET_PACKETS)
+        humLevel[buffCount] = hum + limitTo(voice, HUM_STEP);
+
+    int16_t around = ((int32_t)voiceBefore + voice) >> 1;
+    int32_t bright = voiceMiddle + (((int32_t)voiceMiddle - around) >> 1);
+    voiceBefore = voiceMiddle;
+    voiceMiddle = voice;
+
+    return limitTo((bright * 3 + 128) >> 8, 127);
+}
+
 static inline void captureSample()
 {
     uint8_t value;
@@ -400,18 +449,7 @@ static inline void captureSample()
     }
     else
     {
-        dcLevel -= dcLevel >> DC_SHIFT;
-        dcLevel += sampleReady;
-        int16_t audio = sampleReady - (uint16_t)(dcLevel >> DC_SHIFT);
-        int32_t hum = humLevel[buffCount];
-        int16_t periodic = hum >> HUM_SHIFT;
-        humLevel[buffCount] = hum + audio - periodic;
-        audio = ((int32_t)audio - periodic) >> 6;
-        if (audio > 127)
-            audio = 127;
-        if (audio < -128)
-            audio = -128;
-        value = audio + 128;
+        value = cleanVoice() + 128;
     }
 
     buffer[whichBuff][buffCount] = value;
