@@ -7,6 +7,30 @@
 
 #define STREAM_TIMEOUT_CHECKS 250
 #define RADIO_POLL_TICKS 8
+#define PACKET_TYPE_MASK 0xC0
+#define PACKET_SEQ_MASK 0x3F
+#define PACKET_AUDIO 0x40
+#define PACKET_MESSAGE 0x80
+#define PACKET_END 0xC0
+#define PACKET_SAMPLES (BUFFER_SIZE - 1)
+#define END_REPEATS 5
+#define END_INTERVAL_MS 3
+
+#define RING_SLOTS 16
+#define RING_START 6
+#define RING_TOLERANCE 2
+#define CONCEAL_PACKETS 4
+#define CONCEAL_START 3
+#define SLOT_EMPTY 0
+#define SLOT_REAL 1
+#define SLOT_GUESSED 2
+#define PITCH_MIN 32
+#define PITCH_MAX 128
+#define PITCH_WINDOW 32
+#define HISTORY_PACKETS 6
+#define HISTORY_SAMPLES (HISTORY_PACKETS * PACKET_SAMPLES)
+#define JOINT_SAMPLES 8
+
 #define MESSAGE_REPEATS 20
 #define MESSAGE_INTERVAL_MS 10
 
@@ -22,7 +46,7 @@
 #define DC_START (9930UL << DC_SHIFT)
 #define HUM_SHIFT 6
 #define HUM_STEP 4096
-#define QUIET_CHANGE (640UL * BUFFER_SIZE)
+#define QUIET_CHANGE (640UL * PACKET_SAMPLES)
 #define QUIET_PACKETS 16
 
 #define PIN (ANALOG_PIN >= 14) ? (ANALOG_PIN - 14) : ANALOG_PIN
@@ -45,11 +69,25 @@ volatile uint8_t bufCtr = 0;
 volatile bool msgReady = false;
 volatile uint8_t messageBuffer[BUFFER_SIZE];
 
-volatile uint8_t intCount = 0;
 volatile uint8_t buffCount = 0;
 volatile bool buffEmpty[2] = {true, true};
 volatile bool whichBuff = false;
 uint8_t buffer[2][BUFFER_SIZE];
+uint8_t sendSeq = 0;
+
+uint8_t ring[RING_SLOTS][PACKET_SAMPLES];
+volatile uint8_t ringState[RING_SLOTS];
+volatile bool playing = false;
+volatile bool streamEnded = false;
+volatile uint8_t playSeq = 0;
+volatile uint8_t newestSeq = 0;
+volatile uint8_t endSeq = 0;
+volatile uint8_t waitedPackets = 0;
+uint8_t playSlot = 0;
+uint8_t playCount = 0;
+uint8_t playLength = 0;
+volatile uint8_t lostPackets = 0;
+bool playSilence = false;
 
 volatile uint8_t gain = 8;
 
@@ -62,8 +100,8 @@ uint16_t sampleSum = 0;
 uint16_t sampleReady = 0;
 uint8_t sampleCount = 0;
 uint32_t dcLevel = DC_START;
-int32_t humLevel[BUFFER_SIZE];
-int16_t lastPacket[BUFFER_SIZE];
+int32_t humLevel[PACKET_SAMPLES];
+int16_t lastPacket[PACKET_SAMPLES];
 uint32_t packetChange = 0;
 int16_t voiceMiddle = 0;
 int16_t voiceBefore = 0;
@@ -112,9 +150,41 @@ void stopSampling()
     }
 }
 
+void resetPlayback(uint8_t seq)
+{
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        for (uint8_t i = 0; i < RING_SLOTS; i++)
+            ringState[i] = SLOT_EMPTY;
+        playing = false;
+        streamEnded = false;
+        playSeq = seq;
+        newestSeq = seq;
+        waitedPackets = 0;
+        playCount = 0;
+        playLength = 0;
+        lostPackets = CONCEAL_PACKETS;
+        playSilence = false;
+    }
+}
+
+void sendEnd()
+{
+    uint8_t packet[BUFFER_SIZE] = {0};
+    packet[0] = PACKET_END | sendSeq;
+
+    for (uint8_t i = 0; i < END_REPEATS; i++)
+    {
+        radio.startFastWrite(packet, BUFFER_SIZE, 1);
+        delay(END_INTERVAL_MS);
+    }
+}
+
 void receive()
 {
     stopSampling();
+    if (transmitting)
+        sendEnd();
     transmitting = false;
     ADCSRA = 0;
     ADCSRB = 0;
@@ -122,9 +192,7 @@ void receive()
     isStreaming = false;
     pauseCntr = 0;
     bufCtr = 0;
-    intCount = 0;
-    buffEmpty[0] = true;
-    buffEmpty[1] = true;
+    resetPlayback(0);
 
     ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
     {
@@ -305,45 +373,181 @@ void setVolume(uint8_t volume)
     gain = gainTable[volume & 7];
 }
 
+void stopStream()
+{
+    isStreaming = false;
+    playing = false;
+    pauseCntr = 0;
+    digitalWrite(LED_PIN, LOW);
+}
+
+void acceptAudio(uint8_t seq, const uint8_t *samples)
+{
+    if (!isStreaming)
+    {
+        resetPlayback(seq);
+        isStreaming = true;
+        digitalWrite(LED_PIN, HIGH);
+    }
+
+    uint8_t ahead = (seq - playSeq) & PACKET_SEQ_MASK;
+    if (ahead > PACKET_SEQ_MASK - RING_SLOTS)
+        return;
+    if (ahead >= RING_SLOTS)
+    {
+        resetPlayback(seq);
+        ahead = 0;
+    }
+
+    uint8_t slot = seq % RING_SLOTS;
+    memcpy(ring[slot], samples, PACKET_SAMPLES);
+    ringState[slot] = SLOT_REAL;
+
+    if (((seq - newestSeq) & PACKET_SEQ_MASK) < RING_SLOTS)
+        newestSeq = seq;
+    if (ahead >= RING_START - 1)
+        playing = true;
+}
+
+void handlePacket(const uint8_t *packet)
+{
+    uint8_t type = packet[0] & PACKET_TYPE_MASK;
+    uint8_t seq = packet[0] & PACKET_SEQ_MASK;
+
+    if (type == PACKET_AUDIO)
+    {
+        acceptAudio(seq, packet + 1);
+    }
+    else if (type == PACKET_END && isStreaming)
+    {
+        endSeq = seq;
+        streamEnded = true;
+        playing = true;
+    }
+    else if (type == PACKET_MESSAGE && isMessage(packet))
+    {
+        storeMessage(packet);
+    }
+}
+
+uint16_t pitchDifference(const uint8_t *recent, uint8_t lag)
+{
+    const uint8_t *past = recent - lag;
+    uint16_t difference = 0;
+
+    for (uint8_t i = 0; i < PITCH_WINDOW; i += 2)
+    {
+        uint8_t a = recent[i];
+        uint8_t b = past[i];
+        difference += a > b ? a - b : b - a;
+    }
+
+    return difference;
+}
+
+uint8_t findPitch(const uint8_t *history)
+{
+    const uint8_t *recent = history + HISTORY_SAMPLES - PITCH_WINDOW;
+    uint16_t best = 0xFFFF;
+    uint8_t pitch = PITCH_MIN;
+
+    for (uint8_t lag = PITCH_MIN; lag <= PITCH_MAX; lag += 2)
+    {
+        uint16_t difference = pitchDifference(recent, lag);
+        if (difference < best)
+        {
+            best = difference;
+            pitch = lag;
+        }
+    }
+
+    uint8_t coarse = pitch;
+    if (coarse > PITCH_MIN && pitchDifference(recent, coarse - 1) < best)
+    {
+        best = pitchDifference(recent, coarse - 1);
+        pitch = coarse - 1;
+    }
+    if (pitchDifference(recent, coarse + 1) < best)
+        pitch = coarse + 1;
+
+    return pitch;
+}
+
+void guessPacket(uint8_t seq)
+{
+    uint8_t slot = seq % RING_SLOTS;
+
+    if (lostPackets >= CONCEAL_PACKETS)
+    {
+        memset(ring[slot], 128, PACKET_SAMPLES);
+        return;
+    }
+
+    uint8_t history[HISTORY_SAMPLES];
+    for (uint8_t i = 0; i < HISTORY_PACKETS; i++)
+        memcpy(history + i * PACKET_SAMPLES, ring[(uint8_t)(seq - HISTORY_PACKETS + i) % RING_SLOTS], PACKET_SAMPLES);
+
+    const uint8_t *source = history + HISTORY_SAMPLES - findPitch(history);
+    uint8_t scale = lostPackets ? CONCEAL_PACKETS - lostPackets : CONCEAL_PACKETS;
+    int16_t guess[PACKET_SAMPLES + 1];
+    for (uint8_t i = 0; i <= PACKET_SAMPLES; i++)
+        guess[i] = ((int16_t)source[i] - 128) * scale / CONCEAL_PACKETS;
+
+    int16_t jump = 0;
+    uint8_t next = (uint8_t)(seq + 1) % RING_SLOTS;
+    if (ringState[next] == SLOT_REAL)
+        jump = (int16_t)ring[next][0] - 128 - guess[PACKET_SAMPLES];
+
+    for (uint8_t i = 0; i < PACKET_SAMPLES; i++)
+    {
+        int16_t value = guess[i];
+        if (i >= PACKET_SAMPLES - JOINT_SAMPLES)
+            value += jump * (i + 1 - (PACKET_SAMPLES - JOINT_SAMPLES)) / (JOINT_SAMPLES + 1);
+        value += 128;
+        ring[slot][i] = value < 0 ? 0 : value > 255 ? 255 : value;
+    }
+}
+
+void fillGap()
+{
+    uint8_t seq = playSeq;
+    uint8_t slot = seq % RING_SLOTS;
+
+    if (!playing || playCount < CONCEAL_START || ringState[slot] != SLOT_EMPTY)
+        return;
+    if (streamEnded && seq == endSeq)
+        return;
+
+    guessPacket(seq);
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        if (playSeq == seq && ringState[slot] == SLOT_EMPTY)
+        {
+            ringState[slot] = SLOT_GUESSED;
+            if (lostPackets < CONCEAL_PACKETS)
+                lostPackets++;
+        }
+    }
+}
+
 void handleRadio()
 {
-    if (isStreaming)
-    {
-        uint8_t next = !whichBuff;
-        if (!buffEmpty[next])
-            return;
+    uint8_t packet[BUFFER_SIZE];
+    bool received = false;
 
-        if (radio.available())
-        {
-            radio.read(&buffer[next], BUFFER_SIZE);
-            if (isMessage(buffer[next]))
-                storeMessage(buffer[next]);
-            else
-                buffEmpty[next] = false;
-            pauseCntr = 0;
-        }
-        else if (++pauseCntr > STREAM_TIMEOUT_CHECKS)
-        {
-            pauseCntr = 0;
-            isStreaming = false;
-            digitalWrite(LED_PIN, LOW);
-        }
-    }
-    else if (radio.available())
+    for (uint8_t i = 0; i < 3 && radio.available(); i++)
     {
-        radio.read(&buffer[0], BUFFER_SIZE);
-
-        if (isMessage(buffer[0]))
-        {
-            storeMessage(buffer[0]);
-        }
-        else
-        {
-            pauseCntr = 0;
-            isStreaming = true;
-            digitalWrite(LED_PIN, HIGH);
-        }
+        radio.read(packet, BUFFER_SIZE);
+        handlePacket(packet);
+        received = true;
     }
+
+    if (received)
+        pauseCntr = 0;
+    else if (isStreaming && ++pauseCntr > STREAM_TIMEOUT_CHECKS)
+        stopStream();
+
+    fillGap();
 }
 
 void sendAudio()
@@ -363,6 +567,40 @@ static inline void setLevel(uint16_t value)
     target = value;
 }
 
+static inline bool nextPacket()
+{
+    playCount = 0;
+
+    if (streamEnded && playSeq == endSeq)
+    {
+        stopStream();
+        return false;
+    }
+
+    uint8_t slot = playSeq % RING_SLOTS;
+    uint8_t state = ringState[slot];
+    ringState[slot] = SLOT_EMPTY;
+    playSilence = state == SLOT_EMPTY;
+    playSlot = slot;
+    if (state == SLOT_REAL)
+        lostPackets = 0;
+
+    int8_t stored = (newestSeq - playSeq) & PACKET_SEQ_MASK;
+    if (stored > PACKET_SEQ_MASK / 2)
+        stored -= PACKET_SEQ_MASK + 1;
+    playSeq = (playSeq + 1) & PACKET_SEQ_MASK;
+
+    playLength = PACKET_SAMPLES;
+    if (!streamEnded && state == SLOT_REAL)
+    {
+        if (stored > RING_START - 1 + RING_TOLERANCE)
+            playLength--;
+        else if (stored < RING_START - 1 - RING_TOLERANCE)
+            playLength++;
+    }
+    return true;
+}
+
 static inline void playSample()
 {
     if (toneStep)
@@ -372,22 +610,27 @@ static inline void playSample()
         return;
     }
 
-    if (isStreaming && !buffEmpty[whichBuff])
+    if (isStreaming && !playing && ++playCount >= PACKET_SAMPLES)
     {
-        int16_t sample = (int16_t)buffer[whichBuff][intCount] - 128;
-        setLevel(LEVEL_MIDDLE + sample * gain);
-
-        if (++intCount >= BUFFER_SIZE)
+        playCount = 0;
+        if (++waitedPackets >= RING_START)
         {
-            intCount = 0;
-            buffEmpty[whichBuff] = true;
-            whichBuff = !whichBuff;
+            playLength = 0;
+            playing = true;
         }
-        return;
     }
 
-    if (isStreaming)
-        whichBuff = !whichBuff;
+    if (playing && (playCount < playLength || nextPacket()))
+    {
+        uint8_t i = playCount < PACKET_SAMPLES ? playCount : PACKET_SAMPLES - 1;
+        playCount++;
+        if (!playSilence)
+        {
+            int16_t sample = (int16_t)ring[playSlot][i] - 128;
+            setLevel(LEVEL_MIDDLE + sample * gain);
+            return;
+        }
+    }
 
     if (target > LEVEL_MIDDLE + LEVEL_FADE_STEP)
         setLevel(target - LEVEL_FADE_STEP);
@@ -422,7 +665,7 @@ static inline int16_t cleanVoice()
     if (quietPackets >= QUIET_PACKETS)
         humLevel[buffCount] = hum + limitTo(voice, HUM_STEP);
 
-    if (buffCount == BUFFER_SIZE - 1)
+    if (buffCount == PACKET_SAMPLES - 1)
     {
         if (packetChange >= QUIET_CHANGE)
             quietPackets = 0;
@@ -453,11 +696,13 @@ static inline void captureSample()
         value = cleanVoice() + 128;
     }
 
-    buffer[whichBuff][buffCount] = value;
+    buffer[whichBuff][buffCount + 1] = value;
 
-    if (++buffCount >= BUFFER_SIZE)
+    if (++buffCount >= PACKET_SAMPLES)
     {
         buffCount = 0;
+        buffer[whichBuff][0] = PACKET_AUDIO | sendSeq;
+        sendSeq = (sendSeq + 1) & PACKET_SEQ_MASK;
         buffEmpty[whichBuff] = false;
         whichBuff = !whichBuff;
     }
